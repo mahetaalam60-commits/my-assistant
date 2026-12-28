@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="hi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>वीडियो बनाने वाला</title>
+<style>
+:root{--bg:#eef4f2;--card:#fff;--ink:#14312c;--me:#0f6b5c;--meink:#fff;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1b19;--card:#1b2f2b;--ink:#e6f2ef;--me:#5fd0b8;--meink:#08231e;color-scheme:dark}}
+body{margin:0 auto;max-width:480px;padding:16px;background:var(--bg);color:var(--ink);font:17px/1.5 system-ui,sans-serif}
+textarea,input,button{box-sizing:border-box;width:100%;margin:6px 0;padding:12px;border-radius:12px;border:1px solid var(--me);background:var(--card);color:var(--ink);font:inherit}
+button{background:var(--me);color:var(--meink)}
+canvas,video{width:100%;border-radius:12px}
+a{color:var(--me)}
+</style>
+</head>
+<body>
+<h1>वीडियो बनाने वाला</h1>
+<textarea id="idea" rows="3" placeholder="कहानी का आइडिया"></textarea>
+<input id="sec" type="number" value="24" min="8" max="60" aria-label="सेकंड">
+<button id="go">वीडियो बनाओ</button>
+<p id="st">सेकंड 8 से 60 तक रखें।</p>
+<canvas id="c" width="720" height="1280" hidden></canvas>
+<div id="out"></div>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('st').textContent = t;
+function key(name, label){
+  let k = '';
+  try { k = localStorage.getItem(name) || ''; } catch(e){}
+  if(!k){
+    k = (prompt(label) || '').trim();
+    try { localStorage.setItem(name, k); } catch(e){}
+  }
+  return k;
+}
+async function get(url, opts){
+  const r = await fetch(url, opts);
+  if(!r.ok) throw new Error('सर्वर ने मना किया (' + r.status + '). key या मुफ़्त सीमा जाँचें।');
+  return r;
+}
+function draw(x, img, text, zoom){
+  const s = Math.max(720 / img.width, 1280 / img.height) * zoom;
+  x.drawImage(img, (720 - img.width * s) / 2, (1280 - img.height * s) / 2, img.width * s, img.height * s);
+  const lines = [''];
+  x.font = '36px system-ui';
+  for(const w of text.split(' ')){
+    const t = (lines[lines.length - 1] + ' ' + w).trim();
+    if(x.measureText(t).width > 660) lines.push(w); else lines[lines.length - 1] = t;
+  }
+  const top = 1200 - lines.length * 48;
+  x.fillStyle = 'rgba(0,0,0,.6)';
+  x.fillRect(0, top - 48, 720, lines.length * 48 + 36);
+  x.fillStyle = '#fff';
+  x.textAlign = 'center';
+  lines.forEach((l, i) => x.fillText(l, 360, top + i * 48));
+}
+$('go').onclick = async () => {
+  const idea = $('idea').value.trim();
+  if(!idea){ say('पहले आइडिया लिखें।'); return; }
+  const g = key('gkey', 'Gemini API key चिपकाएँ');
+  const p = key('pkey', 'Pollinations API key चिपकाएँ');
+  if(!g || !p) return;
+  const sec = Math.min(60, Math.max(8, Number($('sec').value) || 24));
+  const n = Math.ceil(sec / 8);
+  const ac = new AudioContext();
+  ac.resume();
+  $('go').disabled = true;
+  try{
+    say('कहानी लिख रहा हूँ…');
+    const r = await get('https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent', {
+      method:'POST',
+      headers:{'Content-Type':'application/json','x-goog-api-key':g},
+      body:JSON.stringify({
+        contents:[{parts:[{text:'आइडिया: ' + idea + '\nठीक ' + n + ' सीन की एनिमे कहानी बनाओ। सिर्फ़ JSON array दो। हर item: {"line":"हिंदी में 15 शब्द तक का वाक्य","image":"detailed English anime image prompt, repeat the full character description every time"}'}]}],
+        generationConfig:{responseMimeType:'application/json'}
+      })
+    });
+    const scenes = JSON.parse((await r.json()).candidates[0].content.parts[0].text);
+    const parts = [];
+    for(let i = 0; i < scenes.length; i++){
+      say('सीन ' + (i + 1) + '/' + scenes.length + ' की तस्वीर और आवाज़ बन रही है…');
+      const s = scenes[i];
+      const ib = await (await get('https://gen.pollinations.ai/image/' + encodeURIComponent(s.image) + '?model=flux&width=720&height=1280&key=' + encodeURIComponent(p))).blob();
+      const ab = await (await get('https://gen.pollinations.ai/audio/' + encodeURIComponent(s.line) + '?voice=nova&key=' + encodeURIComponent(p))).arrayBuffer();
+      parts.push({line:s.line, img:await createImageBitmap(ib), audio:await ac.decodeAudioData(ab)});
+    }
+    say('वीडियो जोड़ रहा हूँ। स्क्रीन चालू रखें और यहीं रहें।');
+    const c = $('c'), x = c.getContext('2d');
+    c.hidden = false;
+    const dest = ac.createMediaStreamDestination();
+    const stream = new MediaStream([...c.captureStream(30).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+    const mp4 = MediaRecorder.isTypeSupported('video/mp4');
+    const rec = new MediaRecorder(stream, {mimeType: mp4 ? 'video/mp4' : 'video/webm'});
+    const chunks = [];
+    rec.ondataavailable = e => chunks.push(e.data);
+    const done = new Promise(res => rec.onstop = res);
+    draw(x, parts[0].img, parts[0].line, 1);
+    rec.start();
+    for(const part of parts){
+      const dur = Math.max(sec / parts.length, part.audio.duration + 0.3);
+      const src = ac.createBufferSource();
+      src.buffer = part.audio;
+      src.connect(dest);
+      src.start();
+      const t0 = performance.now();
+      await new Promise(res => (function frame(){
+        const t = (performance.now() - t0) / 1000;
+        draw(x, part.img, part.line, 1 + 0.1 * Math.min(1, t / dur));
+        if(t < dur) requestAnimationFrame(frame); else res();
+      })());
+    }
+    rec.stop();
+    await done;
+    const url = URL.createObjectURL(new Blob(chunks, {type: rec.mimeType}));
+    c.hidden = true;
+    $('out').innerHTML = '<video controls src="' + url + '"></video><p><a download="video.' + (mp4 ? 'mp4' : 'webm') + '" href="' + url + '">वीडियो डाउनलोड करें</a></p>';
+    say('वीडियो तैयार है।');
+  }catch(e){
+    say('नहीं बना: ' + e.message);
+  }
+  $('go').disabled = false;
+};
+</script>
+</body>
+</html>
